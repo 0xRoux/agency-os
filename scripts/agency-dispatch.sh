@@ -7,7 +7,7 @@
 #
 # Usage: agency dispatch [plan-file]
 
-set -euo pipefail
+set -eo pipefail
 
 # Source env
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,7 +17,17 @@ PLAN_FILE="${1:-$AGENCY_DIR/daily-plan.yaml}"
 LIVE_DIR="$AGENCY_LIVE_DIR"
 DATE=$(date +%Y-%m-%d)
 FIRST_PROJECT=$(yq ".projects[0].name" "$PLAN_FILE" 2>/dev/null || echo "default")
-SESSION_NAME="agency-${DATE}-${FIRST_PROJECT}"
+# Sanitize for Zellij session name (no spaces or special chars)
+FIRST_PROJECT_SLUG=$(echo "$FIRST_PROJECT" | tr ' ' '-' | tr -cd '[:alnum:]-_' | tr '[:upper:]' '[:lower:]')
+SESSION_NAME="agency-${DATE}-${FIRST_PROJECT_SLUG}"
+
+# Enforce Unix socket path limit (104 bytes on macOS, 108 on Linux)
+# Zellij socket path: $TMPDIR/zellij-$UID/$VERSION/$SESSION_NAME
+ZELLIJ_SOCK_DIR="${TMPDIR:-/tmp/}zellij-$(id -u)/$(zellij --version 2>&1 | awk '{print $2}')/"
+MAX_SESSION_LEN=$((103 - ${#ZELLIJ_SOCK_DIR}))
+if [[ ${#SESSION_NAME} -gt $MAX_SESSION_LEN ]]; then
+  SESSION_NAME="${SESSION_NAME:0:$MAX_SESSION_LEN}"
+fi
 
 # Colors
 RED='\033[0;31m'
@@ -78,8 +88,8 @@ detect_active_sessions() {
   ACTIVE_AGENCY_SESSIONS=()
   ACTIVE_SESSION_COUNT=0
   local sessions
-  sessions=$(zellij list-sessions 2>/dev/null | sed $'s/\033\[[0-9;]*m//g' || echo "")
-  [[ -z "$sessions" ]] && return
+  sessions=$(zellij list-sessions 2>/dev/null | sed $'s/\033\[[0-9;]*m//g' || true)
+  [[ -z "$sessions" ]] && return 0
 
   while IFS= read -r line; do
     [[ "$line" == *"EXITED"* ]] && continue
@@ -90,6 +100,7 @@ detect_active_sessions() {
     fi
   done <<< "$sessions"
   ACTIVE_SESSION_COUNT=${#ACTIVE_AGENCY_SESSIONS[@]}
+  return 0
 }
 
 # ─── Detect new projects not yet in live dir ───
@@ -115,7 +126,15 @@ prepare_sessions() {
   [[ "${1:-}" == "--append" ]] && append_mode=true
 
   if [[ "$append_mode" == false ]]; then
-    rm -rf "$LIVE_DIR"
+    # Only clean live dirs for projects in the current plan (preserve other sessions)
+    mkdir -p "$LIVE_DIR"
+    local project_count_inner
+    project_count_inner=$(yq '.projects | length' "$PLAN_FILE")
+    for ii in $(seq 0 $((project_count_inner - 1))); do
+      local pname
+      pname=$(yq ".projects[$ii].name" "$PLAN_FILE")
+      rm -rf "$LIVE_DIR/$pname"
+    done
   fi
 
   local project_count
@@ -183,7 +202,7 @@ $recent_commits
 
   # Open PRs (non-blocking)
   local open_prs
-  open_prs=$(cd "$path" && gh pr list --state open --limit 5 2>/dev/null || echo "")
+  open_prs=$(cd "$path" && gh pr list --state open --limit 5 2>/dev/null || true)
   if [[ -n "$open_prs" ]]; then
     context_block+="## Open PRs
 $open_prs
@@ -192,7 +211,7 @@ $open_prs
   fi
 
   # Handoff from previous session
-  if [[ -f "$AGENCY_HANDOFFS_DIR/$name.md" ]]; then
+  if [[ -f "${AGENCY_HANDOFFS_DIR:-/dev/null}/$name.md" ]]; then
     local handoff
     handoff=$(cat "$AGENCY_HANDOFFS_DIR/$name.md")
     context_block+="## Previous Session Handoff
@@ -241,9 +260,9 @@ EOF
   local launcher="/tmp/agency-launch-$name.sh"
 
   # Determine claude flags based on permissions mode
-  local claude_flags="--permission-mode bypassPermissions --worktree"
-  if [[ "$AGENCY_PERMISSIONS_MODE" == "yolo" ]]; then
-    claude_flags="--dangerously-skip-permissions --worktree"
+  local claude_flags="--permission-mode bypassPermissions"
+  if [[ "${AGENCY_PERMISSIONS_MODE:-standard}" == "yolo" ]]; then
+    claude_flags="--dangerously-skip-permissions"
   fi
 
   cat > "$launcher" << LAUNCHER
@@ -255,7 +274,7 @@ echo "======================================"
 echo "  Orchestrator: $name"
 echo "  Path: $path"
 echo "  Session: $session_dir"
-echo "  Permissions: $AGENCY_PERMISSIONS_MODE"
+echo "  Permissions: ${AGENCY_PERMISSIONS_MODE:-standard}"
 echo "======================================"
 echo ""
 
@@ -285,7 +304,7 @@ KDL_START
   cat >> "$layout_file" << KDL_WATCHER
     tab name="Watcher" focus=true {
         pane command="bash" {
-            args "-c" "$AGENCY_SCRIPTS_DIR/agency-watcher.sh"
+            args "-c" "${AGENCY_SCRIPTS_DIR:-$SCRIPT_DIR}/agency-watcher.sh; exec bash"
         }
     }
 KDL_WATCHER
@@ -385,7 +404,7 @@ launch_inside_zellij() {
   cat > "$watcher_layout" << KDL_W
 layout {
     pane command="bash" {
-        args "-c" "$AGENCY_SCRIPTS_DIR/agency-watcher.sh"
+        args "-c" "${AGENCY_SCRIPTS_DIR:-$SCRIPT_DIR}/agency-watcher.sh; exec bash"
     }
 }
 KDL_W
@@ -428,7 +447,7 @@ main() {
   echo -e "${BLUE}Plan:${NC}     $PLAN_FILE"
   echo -e "${BLUE}Date:${NC}     $DATE"
   echo -e "${BLUE}Projects:${NC} $project_count"
-  echo -e "${BLUE}Mode:${NC}     $AGENCY_PERMISSIONS_MODE"
+  echo -e "${BLUE}Mode:${NC}     ${AGENCY_PERMISSIONS_MODE:-standard}"
   if [[ "$inside_zellij" == true ]]; then
     echo -e "${BLUE}Zellij:${NC}   inside active session"
   fi
@@ -440,7 +459,7 @@ main() {
   if [[ "$inside_zellij" == true ]]; then
     if [[ "$ACTIVE_SESSION_COUNT" -gt 0 ]]; then
       local current_session
-      current_session=$(zellij list-sessions 2>/dev/null | sed $'s/\033\[[0-9;]*m//g' | grep -v EXITED | grep "agency-" | head -1 | awk '{print $1}')
+      current_session=$(zellij list-sessions 2>/dev/null | sed $'s/\033\[[0-9;]*m//g' | grep -v EXITED | grep "agency-" | head -1 | awk '{print $1}' || true)
       current_session="${current_session:-unknown}"
 
       if [[ "$current_session" == "$SESSION_NAME" ]]; then
@@ -531,17 +550,14 @@ main() {
     esac
   elif [[ "$ACTIVE_SESSION_COUNT" -gt 0 ]]; then
     echo -e "${BLUE}Other agency session(s) running:${NC}"
-    if [[ "$ACTIVE_SESSION_COUNT" -gt 0 ]]; then
-      for s in "${ACTIVE_AGENCY_SESSIONS[@]}"; do
-        echo -e "    $s"
-      done
-    fi
+    for s in "${ACTIVE_AGENCY_SESSIONS[@]}"; do
+      echo -e "    $s"
+    done
     echo -e "${GREEN}Launching '$SESSION_NAME' alongside them.${NC}"
     echo ""
   fi
 
   # === FRESH LAUNCH ===
-  # Safety: never reached from inside Zellij
   if [[ -n "${ZELLIJ:-}" ]]; then
     echo -e "${RED}FATAL: Fresh launch blocked — already inside Zellij.${NC}"
     exit 1
@@ -558,7 +574,23 @@ main() {
   local layout_file
   layout_file=$(generate_session_layout "$project_count")
 
-  zellij -s "$SESSION_NAME" -n "$layout_file"
+  echo -e "  ${BLUE}Layout:${NC}  $layout_file"
+  echo ""
+
+  if ! zellij -s "$SESSION_NAME" -n "$layout_file" 2>/tmp/agency-zellij-error.log; then
+    echo ""
+    echo -e "${RED}Zellij session failed to launch or exited unexpectedly.${NC}"
+    if [[ -s /tmp/agency-zellij-error.log ]]; then
+      echo -e "${RED}Error:${NC}"
+      cat /tmp/agency-zellij-error.log
+    fi
+
+    # Check if session was created but quit
+    if ! zellij list-sessions 2>/dev/null | sed $'s/\033\[[0-9;]*m//g' | grep -q "$SESSION_NAME"; then
+      echo -e "${YELLOW}Session '$SESSION_NAME' not found. Try re-running: agency dispatch${NC}"
+    fi
+    exit 1
+  fi
 }
 
 main "$@"
