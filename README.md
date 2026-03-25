@@ -2,7 +2,7 @@
 
 # Agency OS
 
-**Turn Claude Code into a dev team.**
+**Turn Claude Code into a dev team.** 🚀
 
 Run multiple AI agents in parallel — each with a specialized role, each on its own branch, each opening its own PR. You plan, approve, and merge. They do the rest.
 
